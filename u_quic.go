@@ -25,7 +25,9 @@ type UQUICConn struct {
 //
 // The config's MinVersion must be at least TLS 1.3.
 func UQUICClient(config *QUICConfig, clientHelloID ClientHelloID) *UQUICConn {
-	return newUQUICConn(UClient(nil, config.TLSConfig, clientHelloID))
+	q := newUQUICConn(UClient(nil, config.TLSConfig, clientHelloID))
+	q.conn.quic.enableSessionEvents = config.EnableSessionEvents
+	return q
 }
 
 func newUQUICConn(uconn *UConn) *UQUICConn {
@@ -65,21 +67,7 @@ func (q *UQUICConn) ApplyPreset(p *ClientHelloSpec) error {
 // NextEvent returns the next event occurring on the connection.
 // It returns an event with a Kind of QUICNoEvent when no events are available.
 func (q *UQUICConn) NextEvent() QUICEvent {
-	qs := q.conn.quic
-	if last := qs.nextEvent - 1; last >= 0 && len(qs.events[last].Data) > 0 {
-		// Write over some of the previous event's data,
-		// to catch callers erroniously retaining it.
-		qs.events[last].Data[0] = 0
-	}
-	if qs.nextEvent >= len(qs.events) {
-		qs.events = qs.events[:0]
-		qs.nextEvent = 0
-		return QUICEvent{Kind: QUICNoEvent}
-	}
-	e := qs.events[qs.nextEvent]
-	qs.events[qs.nextEvent] = QUICEvent{} // zero out references to data
-	qs.nextEvent++
-	return e
+	return (&QUICConn{conn: q.conn.Conn}).NextEvent()
 }
 
 // Close closes the connection and stops any in-progress handshake.
@@ -209,4 +197,10 @@ func (uc *UConn) QUICGetTransportParameters() ([]byte, error) {
 		}
 	}
 	return uc.quic.transportParams, nil
+}
+
+// StoreSession stores an application-processed QUICStoreSession event in the
+// configured cache, matching QUICConn's session-event contract.
+func (q *UQUICConn) StoreSession(session *SessionState) error {
+	return (&QUICConn{conn: q.conn.Conn}).StoreSession(session)
 }

@@ -389,9 +389,34 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// and utlsExtensionPadding are supposed to change
 	if hs.uconn != nil {
 		if hs.uconn.ClientHelloID != HelloGolang {
-			if len(hs.hello.pskIdentities) > 0 {
-				// TODO: wait for someone who cares about PSK to implement
-				return errors.New("uTLS does not support reprocessing of PSK key triggered by HelloRetryRequest")
+			// The retry changes the serialized ClientHello, so its binder must
+			// cover message_hash(CH1), HRR and the actual custom CH2 bytes.
+			var retryPSK *UtlsPreSharedKeyExtension
+			extensions := hs.uconn.Extensions[:0]
+			for _, ext := range hs.uconn.Extensions {
+				if generic, ok := ext.(*GenericExtension); ok && generic.Id == extensionEarlyData {
+					continue
+				}
+				if psk, ok := ext.(PreSharedKeyExtension); ok {
+					if len(hello.pskIdentities) == 0 {
+						continue
+					}
+					var supported bool
+					retryPSK, supported = psk.(*UtlsPreSharedKeyExtension)
+					if !supported {
+						return errors.New("uTLS: HRR requires UtlsPreSharedKeyExtension")
+					}
+					retryPSK.Identities = pskIdentities(hello.pskIdentities).ToPublic()
+				}
+				extensions = append(extensions, ext)
+			}
+			hs.uconn.Extensions = extensions
+			hs.uconn.HandshakeState.Hello.EarlyData = false
+			hs.uconn.HandshakeState.Hello.PskIdentities = pskIdentities(hello.pskIdentities).ToPublic()
+			hs.uconn.HandshakeState.Hello.PskBinders = hello.pskBinders
+			if hello.earlyData {
+				hello.earlyData = false
+				c.quicRejectedEarlyData()
 			}
 
 			keyShareExtFound := false
@@ -439,6 +464,28 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 				return err
 			}
 			hs.hello.original = hs.uconn.HandshakeState.Hello.Raw
+			if retryPSK != nil {
+				transcript := hs.suite.hash.New()
+				transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
+				transcript.Write(chHash)
+				if err := transcriptMsg(hs.serverHello, transcript); err != nil {
+					return err
+				}
+				if err := computeAndUpdatePSK(hs.hello, hs.binderKey, transcript, hs.suite.finishedHash); err != nil {
+					return err
+				}
+				// updateBinders changes fields only; custom serialization is
+				// already cached in original, so patch its final binder bytes.
+				end := len(hs.hello.original)
+				for i := len(hs.hello.pskBinders) - 1; i >= 0; i-- {
+					binder := hs.hello.pskBinders[i]
+					end -= len(binder)
+					copy(hs.hello.original[end:], binder)
+					end-- // uint8 binder length
+				}
+				retryPSK.Binders = hs.hello.pskBinders
+				hs.uconn.HandshakeState.Hello.PskBinders = hs.hello.pskBinders
+			}
 		}
 	}
 	// [uTLS SECTION ENDS]

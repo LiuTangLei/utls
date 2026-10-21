@@ -179,6 +179,16 @@ func (uconn *UConn) uLoadSession() error {
 		if session == nil || err != nil {
 			return err
 		}
+		// loadSession's private ClientHello is a copy. Preserve its QUIC early
+		// data decision in the public state used by the custom marshaler.
+		uconn.HandshakeState.Hello.EarlyData = hello.earlyData
+		if hello.earlyData {
+			// pre_shared_key must remain the final extension (RFC 8446).
+			last := len(uconn.Extensions) - 1
+			uconn.Extensions = append(uconn.Extensions, nil)
+			copy(uconn.Extensions[last+1:], uconn.Extensions[last:])
+			uconn.Extensions[last] = &GenericExtension{Id: extensionEarlyData}
+		}
 		if session.version == VersionTLS12 {
 			// We use the session ticket extension for tls 1.2 session resumption
 			uconn.sessionController.initSessionTicketExt(session, hello.sessionTicket)
