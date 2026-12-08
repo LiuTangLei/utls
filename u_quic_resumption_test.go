@@ -21,14 +21,13 @@ type sessionEventQUIC interface {
 func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "hello_retry"}[retry], func(t *testing.T) {
-			clientConfig := testConfig.Clone()
+			clientConfig := testConfigClient.Clone()
 			clientConfig.MinVersion = VersionTLS13
 			clientConfig.MaxVersion = VersionTLS13
 			clientConfig.NextProtos = []string{"h3"}
-			clientConfig.ServerName = "example.go.dev"
 			clientConfig.OmitEmptyPsk = true
 			clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
-			serverConfig := testConfig.Clone()
+			serverConfig := testConfigServer.Clone()
 			serverConfig.MinVersion = VersionTLS13
 			serverConfig.NextProtos = []string{"h3"}
 			serverConfig.CurvePreferences = []CurveID{X25519}
