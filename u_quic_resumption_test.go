@@ -5,7 +5,9 @@
 package tls
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -18,10 +20,19 @@ type sessionEventQUIC interface {
 	ConnectionState() ConnectionState
 }
 
+type failingHRRPSK struct{ UtlsPreSharedKeyExtension }
+
+func (*failingHRRPSK) UpdateOnHRR([]byte, *clientHandshakeStateTLS13, time.Time) error {
+	return errors.New("test: cannot update the PSK for HRR")
+}
+
 func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
-	for _, retry := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ordinary", true: "hello_retry"}[retry], func(t *testing.T) {
+	for _, name := range []string{"ordinary", "hello_retry", "failed_psk_update"} {
+		t.Run(name, func(t *testing.T) {
+			retry := name != "ordinary"
 			clientConfig := testConfigClient.Clone()
+			now := clientConfig.time()
+			clientConfig.Time = func() time.Time { return now }
 			clientConfig.MinVersion = VersionTLS13
 			clientConfig.MaxVersion = VersionTLS13
 			clientConfig.NextProtos = []string{"h3"}
@@ -36,6 +47,12 @@ func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
 					serverConfig.CurvePreferences = []CurveID{CurveP256}
 				}
 				u := UQUICClient(&QUICConfig{TLSConfig: clientConfig, EnableSessionEvents: true}, HelloCustom)
+				failUpdate := name == "failed_psk_update" && attempt == 1
+				if failUpdate {
+					if err := u.conn.SetPskExtension(&failingHRRPSK{}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if e := u.ApplyPreset(&ClientHelloSpec{TLSVersMin: VersionTLS13, TLSVersMax: VersionTLS13, CipherSuites: []uint16{TLS_AES_128_GCM_SHA256}, CompressionMethods: []uint8{0}, Extensions: []TLSExtension{
 					&SNIExtension{ServerName: clientConfig.ServerName}, &SupportedCurvesExtension{Curves: []CurveID{X25519, CurveP256}}, &KeyShareExtension{KeyShares: []KeyShare{{Group: X25519}}}, &SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []SignatureScheme{PSSWithSHA256, ECDSAWithP256AndSHA256}}, &SupportedVersionsExtension{Versions: []uint16{VersionTLS13}}, &PSKKeyExchangeModesExtension{Modes: []uint8{1}}, &ALPNExtension{AlpnProtocols: []string{"h3"}}, &QUICTransportParametersExtension{}, &UtlsPreSharedKeyExtension{},
 				}}); e != nil {
@@ -54,6 +71,7 @@ func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
 				ends := []sessionEventQUIC{u, server}
 				complete := [2]bool{}
 				stored, resumed, early, rejected := false, false, false, false
+				var hellos []clientHelloMsg
 				idle, i := 0, 0
 				for idle < 2 {
 					q := ends[i]
@@ -65,7 +83,19 @@ func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
 					}
 					idle = 0
 					switch event.Kind {
+					case QUICErrorEvent:
+						t.Fatal(event.Err)
 					case QUICWriteData:
+						if i == 0 && retry && attempt == 1 && event.Level == QUICEncryptionLevelInitial {
+							var hello clientHelloMsg
+							if !hello.unmarshal(bytes.Clone(event.Data)) {
+								t.Fatal("invalid ClientHello")
+							}
+							hellos = append(hellos, hello)
+							if len(hellos) == 1 {
+								now = now.Add(200 * time.Millisecond)
+							}
+						}
 						if e := ends[i^1].HandleData(event.Level, event.Data); e != nil {
 							t.Fatal(e)
 						}
@@ -106,14 +136,31 @@ func TestUQUICSessionEventsAndEarlyData(t *testing.T) {
 				if attempt == 0 && (resumed || early) {
 					t.Fatal("first connection resumed")
 				}
-				if attempt > 0 && (!resumed || !u.ConnectionState().DidResume) {
-					t.Fatal("PSK resumption was not used")
+				wantResume := attempt > 0 && !failUpdate
+				if resumed != (attempt > 0) || u.ConnectionState().DidResume != wantResume {
+					t.Fatalf("attempt=%d offered=%v resumed=%v failed update=%v", attempt, resumed, u.ConnectionState().DidResume, failUpdate)
 				}
 				if attempt == 1 && !early {
 					t.Fatal("early write secret missing")
 				}
-				if retry && attempt == 1 && !rejected {
-					t.Fatal("HRR did not reject early data")
+				if retry && attempt == 1 {
+					if !rejected || len(hellos) != 2 || len(hellos[0].pskIdentities) != 1 || hellos[1].earlyData {
+						t.Fatal("expected HRR to reject early data and produce a second ClientHello")
+					}
+					public := u.conn.HandshakeState.Hello
+					if failUpdate {
+						if len(hellos[1].pskIdentities) != 0 || len(hellos[1].pskBinders) != 0 || len(public.PskIdentities) != 0 || len(public.PskBinders) != 0 {
+							t.Fatal("stale PSK after failed update")
+						}
+					} else {
+						if len(hellos[1].pskIdentities) != 1 || len(public.PskIdentities) != 1 {
+							t.Fatal("missing resumed PSK after HRR")
+						}
+						age := hellos[1].pskIdentities[0].obfuscatedTicketAge
+						if age != public.PskIdentities[0].ObfuscatedTicketAge || age-hellos[0].pskIdentities[0].obfuscatedTicketAge != 200 {
+							t.Fatal("unexpected ticket age after HRR")
+						}
+					}
 				}
 				if attempt == 2 && early {
 					t.Fatal("changing the resume event failed to disable early data")

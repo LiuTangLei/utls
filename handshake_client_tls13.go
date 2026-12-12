@@ -353,6 +353,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		hello.keyShares = hello.keyShares[:1]
 	}
 
+	var ticketTime time.Time
 	if len(hello.pskIdentities) > 0 {
 		pskSuite := cipherSuiteTLS13ByID(hs.session.cipherSuite)
 		if pskSuite == nil {
@@ -360,7 +361,8 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		}
 		if pskSuite.hash == hs.suite.hash {
 			// Update binders and obfuscated_ticket_age.
-			ticketAge := c.config.time().Sub(time.Unix(int64(hs.session.createdAt), 0))
+			ticketTime = c.config.time()
+			ticketAge := ticketTime.Sub(time.Unix(int64(hs.session.createdAt), 0))
 			hello.pskIdentities[0].obfuscatedTicketAge = uint32(ticketAge/time.Millisecond) + hs.session.ageAdd
 
 			transcript := hs.suite.hash.New()
@@ -390,15 +392,24 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		if hs.uconn.ClientHelloID != HelloGolang {
 			// HRR rejects early data. Keep the custom serialized hello in sync
 			// with the private state before recomputing its PSK binder below.
+			var retryPSK PreSharedKeyExtension
 			extensions := hs.uconn.Extensions[:0]
 			for _, ext := range hs.uconn.Extensions {
 				if generic, ok := ext.(*GenericExtension); ok && generic.Id == extensionEarlyData {
 					continue
 				}
-				if _, ok := ext.(PreSharedKeyExtension); ok {
+				if psk, ok := ext.(PreSharedKeyExtension); ok {
 					if len(hello.pskIdentities) == 0 {
 						continue
 					}
+					// The extension serializes the ticket age. Use the same clock
+					// sample as the private hello, before writing the binder input.
+					if err := psk.UpdateOnHRR(chHash, hs, ticketTime); err != nil {
+						// Continue with a full handshake, omitting the stale PSK.
+						hello.pskIdentities, hello.pskBinders = nil, nil
+						continue
+					}
+					retryPSK = psk
 				}
 				extensions = append(extensions, ext)
 			}
@@ -456,19 +467,8 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 				return err
 			}
 
-			if len(hs.hello.pskIdentities) > 0 {
-				for _, ext := range hs.uconn.Extensions {
-					if psk, ok := ext.(PreSharedKeyExtension); ok {
-						if err := psk.UpdateOnHRR(chHash, hs, c.config.time()); err != nil {
-							// Graceful degradation: clear PSK and continue without resumption.
-							hs.uconn.HandshakeState.Hello.PskIdentities = nil
-							hs.uconn.HandshakeState.Hello.PskBinders = nil
-						} else {
-							psk.PatchBuiltHello(hs.uconn.HandshakeState.Hello)
-						}
-						break
-					}
-				}
+			if retryPSK != nil {
+				retryPSK.PatchBuiltHello(hs.uconn.HandshakeState.Hello)
 			}
 
 			hs.hello.original = hs.uconn.HandshakeState.Hello.Raw
